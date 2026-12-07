@@ -159,6 +159,9 @@ function createAuthController(User, { sendEmail }, config) {
 
   const forgotPassword = async (req, res, next) => {
     try {
+      if (!config.resetUrl) {
+        throw new AppError(503, "Password recovery is not configured. Set PASSWORD_RESET_URL to the frontend reset-password page.", "PASSWORD_RESET_NOT_CONFIGURED");
+      }
       const { email } = req.body;
 
       if (!email) {
@@ -250,19 +253,45 @@ function createAuthController(User, { sendEmail }, config) {
     }
   };
 
-  const resendVerification = async (req, res) => {
-    const message = "If the account needs verification, a verification link will be sent";
-    const user = await User.getUserByEmail(req.body.email.trim().toLowerCase());
-    if (user && !user.is_email_verified) {
-      const token = crypto.randomBytes(32).toString("hex");
-      const hash = crypto.createHash("sha256").update(token).digest("hex");
-      await User.saveVerificationToken(user.user_id, hash, new Date(Date.now() + 15 * 60 * 1000));
-      const link = `${config.baseUrl}/api/auth/verify-email?token=${token}`;
-      await sendEmail({ to: user.email, subject: "Vehicle Finder - Verify Your Email",
-        text: `Open this link to verify your email: ${link}` });
+const resendVerification = async (req, res, next) => {
+  try {
+    const email = req.body.email.trim().toLowerCase();
+
+    const user = await User.getUserByEmail(email);
+
+    const message =
+      "If the account needs verification, a verification link will be sent";
+
+    if (!user || user.is_email_verified) {
+      return res.status(200).json({ message });
     }
-    res.json({ message });
-  };
+
+    const token = crypto.randomBytes(32).toString("hex");
+
+    const hash = crypto
+      .createHash("sha256")
+      .update(token)
+      .digest("hex");
+
+    const expires = new Date(Date.now() + 15 * 60 * 1000);
+
+    await User.saveVerificationToken(user.user_id, hash, expires);
+
+    const link =
+      `${config.baseUrl}/api/auth/verify-email?token=${token}`;
+
+    await sendEmail({
+      to: user.email,
+      subject: "Vehicle Finder - Verify Your Email",
+      text: `Open this link to verify your email: ${link}`,
+    });
+
+    return res.status(200).json({ message });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 
   return {
     resendVerification,
