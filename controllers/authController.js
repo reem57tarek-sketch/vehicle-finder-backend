@@ -1,103 +1,73 @@
-const bcrypt = require("bcryptjs");
+const bcrypt = require("bcrypt");
+const crypto = require("crypto");
+const jwt = require("jsonwebtoken");
+
 const AppError = require("../utils/AppError");
-const { MAX_ATTEMPTS, generateOtp, hashOtp, safeEqual } = require("../services/otpService");
-const { otpEmail } = require("../services/emailTemplates");
-const { createTokenService } = require("../services/tokenService");
-
-const publicUser = ({ user_id, full_name, email, phone_number, is_email_verified, created_at }) =>
-  ({ user_id, full_name, email, phone_number: phone_number ?? null, is_email_verified: is_email_verified === true, created_at });
-const normalize = (email) => email.trim().toLowerCase();
-
 function createAuthController(User, { sendEmail }, config) {
-  const tokens = createTokenService(config, User);
-  const cost = config.bcryptCost || 10;
-  const otpMinutes = config.otpTtlMinutes || 10;
-  const cooldownMs = (config.otpResendCooldownSeconds ?? 60) * 1000;
-  // Compared against when the account does not exist so response time does not reveal it.
-  const dummyHash = bcrypt.hashSync("timing-equalizer", cost);
-  const invalidCode = () => new AppError(400, "Invalid or expired code", "INVALID_OTP");
-
-  const cooledDown = (user) => !user.otp?.sent_at || Date.now() - new Date(user.otp.sent_at).getTime() >= cooldownMs;
-
-  async function sendOtp(user, purpose) {
-    const code = generateOtp();
-    await User.setOtp(user.user_id, {
-      purpose, hash: hashOtp(config.jwtSecret, user.email, purpose, code),
-      expires: new Date(Date.now() + otpMinutes * 60 * 1000), attempts: 0, sent_at: new Date(),
-    });
-    try {
-      await sendEmail({ to: user.email, ...otpEmail({ name: user.full_name, code, minutes: otpMinutes, purpose }) });
-    } catch (error) {
-      // Allow an immediate retry: do not apply the resend cooldown to a code that was never delivered.
-      await User.clearOtp(user.user_id).catch(() => {});
-      throw error;
-    }
-  }
-
-  // Verifies a 6-digit code for the given purpose and consumes it. Throws INVALID_OTP otherwise.
-  async function consumeCode(email, otp, purpose, set = {}) {
-    const user = await User.getUserByEmail(email);
-    const stored = user?.otp;
-    if (!user || !stored || stored.purpose !== purpose) throw invalidCode();
-    if (new Date(stored.expires) <= new Date() || (stored.attempts || 0) >= MAX_ATTEMPTS) throw invalidCode();
-    if (!safeEqual(hashOtp(config.jwtSecret, email, purpose, otp), stored.hash)) {
-      await User.bumpOtpAttempts(user.user_id, stored.hash);
-      throw invalidCode();
-    }
-    const consumed = await User.consumeOtp(user.user_id, purpose, stored.hash, set);
-    if (!consumed) throw invalidCode();
-    return consumed;
-  }
 
   const register = async (req, res, next) => {
     try {
-      const { full_name, phone_number, password } = req.body;
-      const email = normalize(req.body.email);
-      // The same response is returned whether or not the email is already registered.
-      const accepted = () => res.status(201).json({
-        message: "If this email can be registered, a 6-digit verification code has been sent to it.",
-        email, expires_in: otpMinutes * 60,
-      });
-      const passwordHash = await bcrypt.hash(password, cost);
-      const existing = await User.getUserByEmail(email);
-      if (existing?.is_email_verified) return accepted();
-      let user;
-      if (existing) {
-        const fields = { full_name: full_name.trim(), phone_number: phone_number || null, password_hash: passwordHash };
-        await User.refreshUnverified(existing.user_id, fields);
-        if (!cooledDown(existing)) return accepted();
-        user = { ...existing, ...fields };
-      } else {
-        try {
-          user = await User.createUser({ full_name: full_name.trim(), email, phone_number: phone_number || null, password_hash: passwordHash });
-        } catch (error) {
-          if (error.code === 11000) return accepted(); // concurrent registration of the same email
-          throw error;
-        }
+      const { full_name, email, phone_number, password } = req.body;
+
+      if (!full_name || !email || !password) {
+        throw new AppError(400, "full_name, email, and password are required");
       }
-      await sendOtp(user, "verify");
-      return accepted();
-    } catch (error) {
-      return next(error);
-    }
-  };
 
-  const verifyOtp = async (req, res, next) => {
-    try {
-      const email = normalize(req.body.email);
-      const user = await consumeCode(email, req.body.otp, "verify", { is_email_verified: true });
-      const session = await tokens.issue(user);
-      return res.status(200).json({ message: "Email verified successfully", ...session, user: publicUser({ ...user, is_email_verified: true }) });
-    } catch (error) {
-      return next(error);
-    }
-  };
+      const normalizedEmail = email.trim().toLowerCase();
 
-  const resendVerification = async (req, res, next) => {
-    try {
-      const user = await User.getUserByEmail(normalize(req.body.email));
-      if (user && !user.is_email_verified && cooledDown(user)) await sendOtp(user, "verify");
-      return res.status(200).json({ message: "If the account needs verification, a new code has been sent." });
+      const existingUser = await User.getUserByEmail(normalizedEmail);
+
+      if (existingUser) {
+        throw new AppError(409, "Email already registered");
+      }
+
+      const passwordHash = await bcrypt.hash(password, 12);
+
+      const verificationToken = crypto.randomBytes(32).toString("hex");
+
+      const verificationTokenHash = crypto
+        .createHash("sha256")
+        .update(verificationToken)
+        .digest("hex");
+
+      const verificationTokenExpires = new Date(
+        Date.now() + 15 * 60 * 1000
+      );
+
+      const user = await User.createUser({
+        full_name: full_name.trim(),
+        email: normalizedEmail,
+        phone_number: phone_number || null,
+        password_hash: passwordHash,
+        verification_token_hash: verificationTokenHash,
+        verification_token_expires: verificationTokenExpires,
+      });
+
+      const verificationLink =
+        `${config.baseUrl}/api/auth/verify-email?token=${verificationToken}`;
+
+      try {
+        await sendEmail({
+          to: normalizedEmail,
+          subject: "Vehicle Finder - Verify Your Email",
+          text: `Open this link to verify your email: ${verificationLink}`,
+          html: `
+            <h2>Welcome to Vehicle Finder!</h2>
+            <p>Please click the link below to verify your email:</p>
+            <a href="${verificationLink}">Verify Email</a>
+            <p>This link expires in 15 minutes.</p>
+          `,
+        });
+      } catch (emailError) {
+        throw new AppError(503, "Account created, but verification email could not be sent. Use resend-verification to try again.", "VERIFICATION_EMAIL_FAILED", { cause: emailError });
+      }
+
+      return res.status(201).json({
+        message:
+          "Registration successful. Please check your email to verify your account.",
+        user,
+      });
+
     } catch (error) {
       return next(error);
     }
@@ -105,41 +75,83 @@ function createAuthController(User, { sendEmail }, config) {
 
   const login = async (req, res, next) => {
     try {
-      const { password } = req.body;
-      const user = await User.getUserByEmail(normalize(req.body.email));
-      const correct = await bcrypt.compare(password, user?.password_hash || dummyHash);
-      if (!user || !correct) throw new AppError(401, "Invalid email or password", "INVALID_CREDENTIALS");
-      if (!user.is_email_verified) throw new AppError(403, "Please verify your email before logging in", "EMAIL_NOT_VERIFIED");
-      const session = await tokens.issue(user);
-      return res.status(200).json({ message: "Login successful", ...session, user: publicUser(user) });
+      const { email, password } = req.body;
+
+      if (!email || !password) {
+        throw new AppError(400, "Email and password are required");
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+
+      const user = await User.getUserByEmail(normalizedEmail);
+
+      if (!user) {
+        throw new AppError(401, "Invalid email or password");
+      }
+
+      const isPasswordCorrect = await bcrypt.compare(
+        password,
+        user.password_hash
+      );
+
+      if (!isPasswordCorrect) {
+        throw new AppError(401, "Invalid email or password");
+      }
+
+      if (!user.is_email_verified) {
+        throw new AppError(403, "Please verify your email before logging in");
+      }
+
+      const token = jwt.sign(
+        {
+          user_id: user.user_id,
+          email: user.email,
+        },
+        config.jwtSecret,
+        { expiresIn: "1h", algorithm: "HS256" }
+      );
+
+      return res.status(200).json({
+        message: "Login successful",
+        token: token,
+        user: {
+          user_id: user.user_id,
+          full_name: user.full_name,
+          email: user.email,
+          phone_number: user.phone_number,
+          is_email_verified: user.is_email_verified,
+        },
+      });
+
     } catch (error) {
       return next(error);
     }
   };
 
-  const refresh = async (req, res, next) => {
+  const verifyEmail = async (req, res, next) => {
     try {
-      const user = await User.consumeRefreshToken(tokens.hashRefresh(req.body.refresh_token));
-      if (!user) throw new AppError(401, "Invalid or expired refresh token", "INVALID_REFRESH_TOKEN");
-      return res.status(200).json({ message: "Token refreshed", ...(await tokens.issue(user)), user: publicUser(user) });
-    } catch (error) {
-      return next(error);
-    }
-  };
+      const { token } = req.query;
 
-  const logout = async (req, res, next) => {
-    try {
-      await User.revokeRefreshToken(tokens.hashRefresh(req.body.refresh_token));
-      return res.status(200).json({ message: "Logged out" });
-    } catch (error) {
-      return next(error);
-    }
-  };
+      if (!token) {
+        throw new AppError(400, "Verification token is required");
+      }
 
-  const logoutAll = async (req, res, next) => {
-    try {
-      await User.revokeAllSessions(String(req.user.user_id));
-      return res.status(200).json({ message: "Logged out from all devices" });
+      const tokenHash = crypto
+        .createHash("sha256")
+        .update(token)
+        .digest("hex");
+
+      const user = await User.verifyEmail(tokenHash);
+
+      if (!user) {
+        throw new AppError(400, "Invalid or expired verification link");
+      }
+
+      return res.status(200).json({
+        message: "Email verified successfully",
+        user,
+      });
+
     } catch (error) {
       return next(error);
     }
@@ -147,9 +159,58 @@ function createAuthController(User, { sendEmail }, config) {
 
   const forgotPassword = async (req, res, next) => {
     try {
-      const user = await User.getUserByEmail(normalize(req.body.email));
-      if (user?.is_email_verified && cooledDown(user)) await sendOtp(user, "reset");
-      return res.status(200).json({ message: "If the account exists, a 6-digit reset code has been sent." });
+      const { email } = req.body;
+
+      if (!email) {
+        throw new AppError(400, "Email is required");
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+
+      const user = await User.getUserForPasswordReset(normalizedEmail);
+
+      if (!user) {
+        return res.status(200).json({
+          message: "If the account exists, a reset link will be sent",
+        });
+      }
+
+      const resetToken = crypto.randomBytes(32).toString("hex");
+
+      const resetTokenHash = crypto
+        .createHash("sha256")
+        .update(resetToken)
+        .digest("hex");
+
+      const resetTokenExpires = new Date(
+        Date.now() + 15 * 60 * 1000
+      );
+
+      await User.saveResetToken(
+        user.user_id,
+        resetTokenHash,
+        resetTokenExpires
+      );
+
+      const resetLink =
+        `${config.resetUrl}?token=${resetToken}`;
+
+      await sendEmail({
+        to: user.email,
+        subject: "Vehicle Finder - Reset Password",
+        text: `Open this link to reset your password: ${resetLink}`,
+        html: `
+          <h2>Reset Your Password</h2>
+          <p>Click the link below to reset your password:</p>
+          <a href="${resetLink}">Reset Password</a>
+          <p>This link expires in 15 minutes.</p>
+        `,
+      });
+
+      return res.status(200).json({
+        message: "If the account exists, a reset link will be sent",
+      });
+
     } catch (error) {
       return next(error);
     }
@@ -157,15 +218,60 @@ function createAuthController(User, { sendEmail }, config) {
 
   const resetPassword = async (req, res, next) => {
     try {
-      const { otp, newPassword } = req.body;
-      const user = await consumeCode(normalize(req.body.email), otp, "reset");
-      await User.setPassword(user.user_id, await bcrypt.hash(newPassword, cost));
-      return res.status(200).json({ message: "Password reset successfully. Please log in again." });
+      const { token, newPassword } = req.body;
+
+      if (!token || !newPassword) {
+        throw new AppError(400, "Token and new password are required");
+      }
+
+      if (newPassword.length < 8) {
+        throw new AppError(400, "Password must be at least 8 characters");
+      }
+
+      const tokenHash = crypto
+        .createHash("sha256")
+        .update(token)
+        .digest("hex");
+
+      const passwordHash = await bcrypt.hash(newPassword, 12);
+
+      const user = await User.resetPassword(tokenHash, passwordHash);
+
+      if (!user) {
+        throw new AppError(400, "Invalid or expired reset link");
+      }
+
+      return res.status(200).json({
+        message: "Password reset successfully",
+      });
+
     } catch (error) {
       return next(error);
     }
   };
 
-  return { register, verifyOtp, resendVerification, login, refresh, logout, logoutAll, forgotPassword, resetPassword };
+  const resendVerification = async (req, res) => {
+    const message = "If the account needs verification, a verification link will be sent";
+    const user = await User.getUserByEmail(req.body.email.trim().toLowerCase());
+    if (user && !user.is_email_verified) {
+      const token = crypto.randomBytes(32).toString("hex");
+      const hash = crypto.createHash("sha256").update(token).digest("hex");
+      await User.saveVerificationToken(user.user_id, hash, new Date(Date.now() + 15 * 60 * 1000));
+      const link = `${config.baseUrl}/api/auth/verify-email?token=${token}`;
+      await sendEmail({ to: user.email, subject: "Vehicle Finder - Verify Your Email",
+        text: `Open this link to verify your email: ${link}` });
+    }
+    res.json({ message });
+  };
+
+  return {
+    resendVerification,
+    register,
+    login,
+    verifyEmail,
+    forgotPassword,
+    resetPassword,
+  };
+
 }
-module.exports = { createAuthController, publicUser };
+module.exports = { createAuthController };

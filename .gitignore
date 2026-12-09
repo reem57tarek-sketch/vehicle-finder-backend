@@ -5,5 +5,3 @@ node_modules/
 *.log
 coverage/
 .tmp/
-.alchemy/
-web.config

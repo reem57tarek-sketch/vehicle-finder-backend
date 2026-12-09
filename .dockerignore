@@ -6,4 +6,3 @@ node_modules
 *.log
 coverage
 test
-web.config

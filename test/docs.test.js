@@ -6,7 +6,7 @@ const { createApp } = require("../app");
 
 const config = { baseUrl: "https://api.example.com", environment: "production", platform: "render", port: 10000,
   corsOrigins: [], jwtSecret: "private-docs-test-secret-must-not-be-published" };
-const makeApp = () => createApp({ config, database: { check: async () => { throw new Error("database offline"); } }, emailService: {}, userModel: {} });
+const makeApp = () => createApp({ config, pool: { query: async () => { throw new Error("database offline"); } }, emailService: {}, userModel: {} });
 
 test("OpenAPI validates and covers every registered API operation with request/response examples", async () => {
   const spec = createOpenApi(config);
@@ -28,10 +28,9 @@ test("OpenAPI validates and covers every registered API operation with request/r
         assert.ok(operation, `${method.toUpperCase()} ${path} is undocumented`);
         assert.ok(operation.operationId);
         operationCount++;
-        if (["post", "put"].includes(method) && operation.requestBody) {
-          assert.ok(operation.requestBody.content["application/json"].example, `${path} needs a request example`);
+        if (["post", "put"].includes(method)) {
+          assert.ok(operation.requestBody?.content["application/json"].example, `${path} needs a request example`);
         }
-        assert.ok(operation.summary && operation.tags?.length, `${path} needs a summary and tag`);
         for (const [status, response] of Object.entries(operation.responses)) {
           assert.ok(response.description, `${path} response ${status} needs a description`);
           assert.ok(response.headers["X-Request-Id"]);
@@ -40,14 +39,11 @@ test("OpenAPI validates and covers every registered API operation with request/r
       }
     }
   }
-  assert.ok(operationCount >= 14);
+  assert.ok(operationCount >= 15);
   const ids = Object.values(spec.paths).flatMap((path) => Object.values(path).map((op) => op.operationId));
   assert.equal(new Set(ids).size, ids.length);
   assert.equal(spec.paths["/health"].get.responses["503"].content["application/json"].example.code, "DATABASE_NOT_READY");
-  assert.equal(spec.paths["/api/auth/register"].post.responses["503"].content["application/json"].example.code, "EMAIL_DELIVERY_FAILED");
-  assert.ok(spec.paths["/api/auth/verify-otp"].post.responses["200"]);
-  assert.ok(!spec.paths["/api/auth/verify-email"], "the old link-based verification is gone");
-  assert.equal(spec.paths["/api/auth/logout-all"].post.security[0].bearerAuth.length, 0);
+  assert.equal(spec.paths["/api/auth/register"].post.responses["503"].content["application/json"].example.code, "VERIFICATION_EMAIL_FAILED");
   assert.equal(spec.paths["/api/users/profile"].put.security[0].bearerAuth.length, 0);
   assert.ok(!spec.paths["/api/auth/login"].post.security);
 });
@@ -74,9 +70,7 @@ test("Swagger page, local assets and spec remain accessible without a database o
   const init = await (await fetch(`${base}/api-docs/swagger-ui-init.js`)).text();
   assert.ok(init.includes('"url": "/openapi.json"'));
   assert.ok(init.includes('"validatorUrl": null'));
-  assert.ok(init.includes('"persistAuthorization": true'));
-  assert.ok(html.includes("vf-theme-toggle"), "dark/light toggle is injected");
-  assert.ok(html.includes("vf-dark"), "dark theme styles are present");
+  assert.ok(init.includes('"persistAuthorization": false'));
   // Run the actual served initializer to verify the browser config resolves to
   // our local spec even if an untrusted ?url= is added to the documentation URL.
   let browserOptions;

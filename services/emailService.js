@@ -2,12 +2,6 @@ const nodemailer = require("nodemailer");
 const AppError = require("../utils/AppError");
 const logger = require("../utils/logger");
 
-// "Vehicle Finder <noreply@example.com>" or "noreply@example.com" -> { name, email }
-function parseSender(value = "") {
-  const match = String(value).match(/^\s*"?([^"<]*?)"?\s*<([^<>\s]+)>\s*$/);
-  return match ? { ...(match[1] ? { name: match[1] } : {}), email: match[2] } : { email: String(value).trim() };
-}
-
 function createEmailService(config, env = process.env, fetchImpl = fetch) {
   const transporter = config.emailProvider === "smtp" ? nodemailer.createTransport({
     host: env.SMTP_HOST, port: config.smtpPort,
@@ -34,20 +28,6 @@ function createEmailService(config, env = process.env, fetchImpl = fetch) {
           const data = await response.json();
           if (!data.id) throw new Error("Email provider returned no message id");
           id = data.id;
-        } else if (config.emailProvider === "brevo") {
-          const response = await fetchImpl("https://api.brevo.com/v3/smtp/email", {
-            method: "POST", signal: AbortSignal.timeout(15000),
-            headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({ sender: parseSender(env.EMAIL_FROM), to: [{ email: to }], subject,
-              ...(html ? { htmlContent: html } : {}), textContent: text || subject }),
-          });
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw new Error(`Email provider returned HTTP ${response.status}`);
-          }
-          const data = await response.json();
-          if (!data.messageId) throw new Error("Email provider returned no message id");
-          id = data.messageId;
         } else if (transporter) {
           const info = await transporter.sendMail({ from: env.EMAIL_FROM, to, subject, text, html });
           if (!info.accepted?.length) throw new Error("SMTP provider rejected the message");
@@ -65,4 +45,4 @@ function createEmailService(config, env = process.env, fetchImpl = fetch) {
   };
 }
 
-module.exports = { createEmailService, parseSender };
+module.exports = { createEmailService };

@@ -1,46 +1,18 @@
 const AppError = require("../utils/AppError");
-
-const hasControlCharacters = /[\u0000-\u001f\u007f]/;
-function problem(value, rule) {
-  if (typeof value !== "string" || !value.trim()) return "must be a non-empty string";
-  if (!rule.password && hasControlCharacters.test(value)) return "contains invalid characters";
-  if (rule.max && value.length > rule.max) return `must be at most ${rule.max} characters`;
-  if (rule.min && value.length < rule.min) return `must be at least ${rule.min} characters`;
-  if (rule.password && Buffer.byteLength(value) > 72) return "must be at most 72 bytes";
-  if (rule.strong && !(/\p{L}/u.test(value) && /\d/.test(value))) return "must contain at least one letter and one number";
-  if (rule.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) return "must be a valid email address";
-  if (rule.otp && !/^\d{6}$/.test(value)) return "must be exactly 6 digits";
-  if (rule.refresh && !/^[A-Za-z0-9_-]{40,128}$/.test(value)) return "is not a valid refresh token";
-  return null;
-}
 function validate(rules, source = "body") {
   return (req, res, next) => {
     const data = req[source];
     if (!data || typeof data !== "object" || Array.isArray(data)) return next(new AppError(400, `A valid ${source} is required`, "VALIDATION_ERROR"));
-    const errors = [];
-    for (const [field, rule] of Object.entries(rules)) {
-      const value = data[field];
+    for (const [key, rule] of Object.entries(rules)) {
+      const value = data[key];
       if (value === undefined && rule.optional) continue;
-      if (value === undefined || value === null) {
-        if (value === null && rule.nullable) continue;
-        errors.push({ field, message: "is required" });
-        continue;
+      if (typeof value !== "string" || !value.trim() || (!rule.password && /[\u0000-\u001f\u007f]/.test(value)) || (rule.max && value.length > rule.max) ||
+          (rule.min && value.length < rule.min) || (rule.password && Buffer.byteLength(value) > 72) ||
+          (rule.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) || (rule.token && !/^[a-f0-9]{64}$/i.test(value))) {
+        return next(new AppError(400, `Invalid ${key}`, "VALIDATION_ERROR"));
       }
-      if (value === "" && rule.nullable) continue;
-      const message = problem(value, rule);
-      if (message) errors.push({ field, message });
     }
-    if (errors.length) return next(Object.assign(new AppError(400, "Validation failed", "VALIDATION_ERROR"), { errors }));
     next();
   };
 }
-module.exports = {
-  validate,
-  email: { email: true, max: 254 },
-  otp: { otp: true },
-  refreshToken: { refresh: true },
-  // New passwords must be 8-72 bytes with at least one letter and one number.
-  newPassword: { min: 8, password: true, strong: true },
-  // Existing passwords are only checked for presence/size so older accounts can still log in.
-  currentPassword: { password: true },
-};
+module.exports = { validate, email: { email: true, max: 254 }, password: { min: 8, password: true }, token: { token: true } };
