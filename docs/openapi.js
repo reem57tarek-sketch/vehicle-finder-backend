@@ -1,41 +1,52 @@
 const { version } = require("../package.json");
 
 const requestId = "c6d9310f-1823-4279-9fc4-19dfd154dd14";
-const tokenExample = "a".repeat(64);
+const jwtExample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoiNTA3ZjFmNzdiY2Y4NmNkNzk5NDM5MDExIn0.signature";
+const refreshExample = "Qk3vN8xT1mWk2uYp0rJc5hLz7sEoD4aGfXiB9nUqRyVtHwKjPe6lMdCbSgZaF1Oy";
 const userExample = {
-  user_id: "1", full_name: "Mostafa Sayed", email: "mostafa@example.com",
+  user_id: "507f1f77bcf86cd799439011", full_name: "Mostafa Sayed", email: "mostafa@example.com",
   phone_number: "01012345678", is_email_verified: true, created_at: "2026-11-23T12:00:00.000Z",
+};
+const sessionExample = {
+  token: jwtExample, token_type: "Bearer", expires_in: 3600, refresh_token: refreshExample, refresh_expires_in: 2592000,
 };
 const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
 const headers = { "X-Request-Id": { description: "Use this ID to find the request in server logs.", schema: { type: "string", format: "uuid" } } };
 const json = (schema, example) => ({ "application/json": { schema, ...(example === undefined ? {} : { example }) } });
 const success = (description, schema, example) => ({ description, headers, content: json(schema, example) });
-const error = (description, message, code = "REQUEST_FAILED") => success(description, ref("Error"), { message, code, requestId });
-const messageSchema = { type: "object", required: ["message"], properties: { message: { type: "string" } } };
+const error = (description, message, code = "REQUEST_FAILED", extra = {}) =>
+  success(description, ref("Error"), { message, code, ...extra, requestId });
+const body = (properties, required = Object.keys(properties)) => ({ type: "object", ...(required.length ? { required } : {}), properties });
+const messageSchema = body({ message: { type: "string" } });
 const message = (text) => success(text, messageSchema, { message: text });
-const userResponse = (text, example = userExample) => success(text, {
-  type: "object", required: ["message", "user"], properties: { message: { type: "string" }, user: ref("User") },
-}, { message: text, user: example });
 const requestBody = (schema, example) => ({ required: true, content: json(schema, example) });
-const bodySchema = (properties, required = Object.keys(properties)) => ({ type: "object", ...(required.length ? { required } : {}), properties });
+
 const email = { type: "string", format: "email", maxLength: 254, example: "mostafa@example.com", description: "Trimmed and converted to lowercase." };
-const password = { type: "string", format: "password", minLength: 8, maxLength: 72, description: "At least 8 characters and at most 72 UTF-8 bytes (bcrypt limit). Whitespace is not trimmed.", example: "ExamplePass123!" };
-const existingPassword = { type: "string", format: "password", minLength: 1, maxLength: 72, description: "Current password; at most 72 UTF-8 bytes.", example: "ExamplePass123!" };
-const token = { type: "string", pattern: "^[a-fA-F0-9]{64}$", minLength: 64, maxLength: 64, example: tokenExample, description: "Replace with the token from the email link. Single-use; expires after 15 minutes." };
-const fullName = { type: "string", minLength: 1, maxLength: 200, example: "Mostafa Sayed", description: "Must contain a non-whitespace character; trimmed before saving." };
-const phone = { type: "string", minLength: 1, maxLength: 32, example: "01012345678" };
+const newPassword = { type: "string", format: "password", minLength: 8, maxLength: 72, example: "ExamplePass123",
+  description: "8-72 bytes with at least one letter and one number. Whitespace is not trimmed." };
+const currentPassword = { type: "string", format: "password", minLength: 1, maxLength: 72, example: "ExamplePass123" };
+const otp = { type: "string", pattern: "^[0-9]{6}$", minLength: 6, maxLength: 6, example: "483920",
+  description: "6-digit code sent by email. Valid for 10 minutes, single use, locked after 5 wrong attempts." };
+const refreshToken = { type: "string", minLength: 40, maxLength: 128, example: refreshExample, description: "Single-use refresh token returned by login, verify-otp or refresh." };
+const fullName = { type: "string", minLength: 1, maxLength: 200, example: "Mostafa Sayed" };
+const phone = { type: "string", nullable: true, maxLength: 32, example: "01012345678", description: "Send null or an empty string to remove the phone number." };
 const bearer = [{ bearerAuth: [] }];
-const validation = error("Invalid or missing fields", "Invalid email", "VALIDATION_ERROR");
+
+const validation = error("Invalid or missing fields; errors lists each field", "Validation failed", "VALIDATION_ERROR",
+  { errors: [{ field: "email", message: "must be a valid email address" }] });
 const internal = error("Unexpected server error; locate its cause using requestId", "Internal server error", "INTERNAL_ERROR");
 const unavailable = error("Database or another required service is unavailable", "A required service is temporarily unavailable", "SERVICE_UNAVAILABLE");
-const authRequired = error("Missing, invalid, or expired Bearer token", "Invalid or expired token", "INVALID_TOKEN");
+const emailFailed = error("The email provider could not deliver the code; try again shortly", "Email delivery is temporarily unavailable. Please try again later.", "EMAIL_DELIVERY_FAILED");
+const rateLimited = error("Too many requests from this address or for this email; wait 15 minutes", "Too many requests. Please try again later.", "RATE_LIMITED");
+const authRequired = error("Missing, invalid, expired or revoked Bearer token", "Invalid or expired token", "INVALID_TOKEN");
+const invalidOtp = error("The code is wrong, expired, already used or locked after too many attempts", "Invalid or expired code", "INVALID_OTP");
 
 function operation(operationId, summary, tags, responses, extra = {}) {
   return { operationId, summary, tags, responses: { "500": internal, "503": unavailable, ...responses }, ...extra };
 }
-function writeOperation(operationId, summary, tags, schema, example, responses, extra = {}) {
+function write(operationId, summary, tags, schema, example, responses, extra = {}) {
   return operation(operationId, summary, tags, {
-    "400": validation,
+    "400": validation, "429": rateLimited,
     "413": error("JSON body exceeds 32KB", "Request body exceeds the size limit", "BODY_TOO_LARGE"),
     "415": error("Unsupported content encoding or charset", "Unsupported request encoding", "UNSUPPORTED_ENCODING"),
     ...responses,
@@ -43,129 +54,130 @@ function writeOperation(operationId, summary, tags, schema, example, responses, 
 }
 
 function createOpenApi(config) {
-  const statusExample = {
-    status: "running", message: "Vehicle Finder server is running", service: "Vehicle Finder API", version,
-    environment: config.environment || "development", platform: config.platform || "standalone",
-    baseUrl: config.baseUrl, host: config.host || "0.0.0.0", port: config.port || 3000,
-    runtime: "Node.js", framework: "Express", uptimeSeconds: 120,
-    timestamp: "2026-11-23T12:00:00.000Z", health: "/health", docs: "/api-docs/", openapi: "/openapi.json",
-  };
-  const readiness = (id) => operation(id, "Check database readiness", ["Status"], {
-    "200": success("Database is connected and required user columns exist", ref("Readiness"), { status: "ok", database: "connected" }),
-    "503": error("Database is unreachable or its schema is incomplete", "Database is unavailable or its schema is not ready", "DATABASE_NOT_READY"),
-  }, { description: "Use this endpoint as the deployment healthcheck. Does not verify email delivery." });
-  // Readiness has a specific 503 response; keep it instead of the generic default.
+  const readiness = operation("getReadiness", "Check database readiness", ["Status"], {
+    "200": success("MongoDB is connected and user indexes are ready", ref("Readiness"), { status: "ok", database: "connected" }),
+    "503": error("MongoDB is unreachable or user indexes cannot be initialized", "MongoDB is unavailable or its indexes are not ready", "DATABASE_NOT_READY"),
+  }, { description: "Use this endpoint as the deployment health check and uptime monitor. It also keeps a free MongoDB Atlas cluster active." });
   const paths = {
-    "/": { get: operation("getServerStatus", "Show server status and runtime details", ["Status"], {
-      "200": success("HTTP server is running", ref("ServerStatus"), statusExample),
-    }, { description: "Reports the HTTP process and configured public URL. Use /health to check the database. The internal listening port can differ from the public HTTPS port." }) },
-    "/health/live": { get: operation("getLiveness", "Check HTTP process liveness", ["Status"], {
-      "200": success("HTTP process is running", bodySchema({ status: { type: "string", enum: ["ok"] } }), { status: "ok" }),
+    "/": { get: operation("getServerStatus", "Show server status", ["Status"], {
+      "200": success("HTTP server is running", ref("ServerStatus"), { status: "running", service: "Vehicle Finder API", version, health: "/health", docs: "/api-docs/", openapi: "/openapi.json" }),
     }) },
-    "/health": { get: readiness("getReadiness") },
-    "/api/db-check": { get: readiness("checkDatabase") },
-    "/api/auth/register": { post: writeOperation("register", "Register and send a verification email", ["Authentication"],
-      bodySchema({ full_name: fullName, email, password, phone_number: phone }, ["full_name", "email", "password"]),
-      { full_name: "Mostafa Sayed", email: "mostafa@example.com", phone_number: "01012345678", password: "ExamplePass123!" }, {
-        "201": userResponse("Registration successful. Please check your email to verify your account.", { ...userExample, is_email_verified: false }),
-        "409": error("Email already registered or concurrent registration conflict", "Email already registered"),
-        "503": error("Account was saved, but email failed; fix delivery and call resend-verification", "Account created, but verification email could not be sent. Use resend-verification to try again.", "VERIFICATION_EMAIL_FAILED"),
-      }, { description: "Verification is required before login. If delivery fails after account creation, retry using /api/auth/resend-verification rather than registering again." }) },
-    "/api/auth/login": { post: writeOperation("login", "Log in and obtain a one-hour JWT", ["Authentication"],
-      bodySchema({ email, password: existingPassword }), { email: "mostafa@example.com", password: "ExamplePass123!" }, {
-        "200": success("Login successful", bodySchema({ message: { type: "string" }, token: { type: "string", description: "Signed JWT; expires in one hour." }, user: ref("User") }),
-          { message: "Login successful", token: "REPLACE_WITH_JWT_FROM_LOGIN", user: (({ created_at, ...user }) => user)(userExample) }),
-        "401": error("Incorrect email or password", "Invalid email or password"),
-        "403": error("Email has not been verified", "Please verify your email before logging in"),
-      }, { description: "Copy the returned token into the Authorize button (without the Bearer prefix). Protected requests will send Authorization: Bearer <token>." }) },
-    "/api/auth/verify-email": { get: operation("verifyEmail", "Verify an email address", ["Authentication"], {
-      "200": userResponse("Email verified successfully", { user_id: "1", full_name: "Mostafa Sayed", email: "mostafa@example.com", is_email_verified: true }),
-      "400": error("Missing, malformed, expired, or previously used token", "Invalid or expired verification link"),
-    }, { parameters: [{ name: "token", in: "query", required: true, schema: token, example: tokenExample }] }) },
-    "/api/auth/forgot-password": { post: writeOperation("forgotPassword", "Send a password-reset link", ["Authentication"],
-      bodySchema({ email }), { email: "mostafa@example.com" }, {
-        "200": message("If the account exists, a reset link will be sent"),
-        "503": error("Email delivery or database temporarily unavailable", "Email delivery is temporarily unavailable. Please try again later.", "EMAIL_DELIVERY_FAILED"),
-      }, { description: "Known and unknown emails share the same success response. The email link opens the configured frontend reset page. Tokens expire after 15 minutes." }) },
-    "/api/auth/resend-verification": { post: writeOperation("resendVerification", "Send a new verification link", ["Authentication"],
-      bodySchema({ email }), { email: "mostafa@example.com" }, {
-        "200": message("If the account needs verification, a verification link will be sent"),
-        "503": error("Email delivery or database temporarily unavailable", "Email delivery is temporarily unavailable. Please try again later.", "EMAIL_DELIVERY_FAILED"),
-      }, { description: "For unverified accounts, replaces the previous token. Unknown and already verified accounts receive the same success message without an email." }) },
-    "/api/auth/reset-password": { post: writeOperation("resetPassword", "Reset a password using the emailed token", ["Authentication"],
-      bodySchema({ token, newPassword: password }), { token: tokenExample, newPassword: "NewExamplePass123!" }, {
-        "200": message("Password reset successfully"),
-        "400": error("Invalid body or invalid, expired, or previously used token", "Invalid or expired reset link"),
-      }, { description: "A successful reset consumes the token. Existing JWTs remain valid until their original expiration." }) },
-    "/api/auth/profile": { get: operation("getTokenProfile", "Inspect authenticated JWT claims", ["Users"], {
-      "200": success("Access granted", bodySchema({ message: { type: "string" }, user: ref("TokenClaims") }),
-        { message: "Access granted", user: { user_id: "1", email: "mostafa@example.com", iat: 1795435200, exp: 1795438800 } }),
+    "/health/live": { get: operation("getLiveness", "Check HTTP process liveness", ["Status"], {
+      "200": success("HTTP process is running", body({ status: { type: "string", enum: ["ok"] } }), { status: "ok" }),
+    }) },
+    "/health": { get: readiness },
+
+    "/api/auth/register": { post: write("register", "Register and receive a 6-digit email code", ["Authentication"],
+      body({ full_name: fullName, email, password: newPassword, phone_number: phone }, ["full_name", "email", "password"]),
+      { full_name: "Mostafa Sayed", email: "mostafa@example.com", phone_number: "01012345678", password: "ExamplePass123" }, {
+        "201": success("A code was sent if the email can be registered", body({ message: { type: "string" }, email: { type: "string" }, expires_in: { type: "integer", description: "Seconds until the code expires." } }),
+          { message: "If this email can be registered, a 6-digit verification code has been sent to it.", email: "mostafa@example.com", expires_in: 600 }),
+        "503": emailFailed,
+      }, { description: "Always answers the same way, so it cannot be used to discover which emails are registered. Next step: POST /api/auth/verify-otp. Registering an email that was never verified replaces the earlier details and sends a new code." }) },
+    "/api/auth/verify-otp": { post: write("verifyOtp", "Verify the email with the 6-digit code", ["Authentication"],
+      body({ email, otp }), { email: "mostafa@example.com", otp: "483920" }, {
+        "200": success("Email verified; the user is signed in", ref("AuthResponse"), { message: "Email verified successfully", ...sessionExample, user: userExample }),
+        "400": invalidOtp,
+      }, { description: "Verifies the account and returns the access and refresh tokens, so no separate login is needed." }) },
+    "/api/auth/resend-verification": { post: write("resendVerification", "Send a new verification code", ["Authentication"],
+      body({ email }), { email: "mostafa@example.com" }, {
+        "200": message("If the account needs verification, a new code has been sent."), "503": emailFailed,
+      }, { description: "Replaces the previous code. At most one code per 60 seconds is sent for the same account. Unknown and already verified emails get the same response." }) },
+    "/api/auth/login": { post: write("login", "Log in and obtain access and refresh tokens", ["Authentication"],
+      body({ email, password: currentPassword }), { email: "mostafa@example.com", password: "ExamplePass123" }, {
+        "200": success("Login successful", ref("AuthResponse"), { message: "Login successful", ...sessionExample, user: userExample }),
+        "401": error("Incorrect email or password", "Invalid email or password", "INVALID_CREDENTIALS"),
+        "403": error("Email has not been verified; call resend-verification then verify-otp", "Please verify your email before logging in", "EMAIL_NOT_VERIFIED"),
+      }, { description: "Copy the returned `token` into **Authorize** (without the Bearer prefix). The access token lasts one hour; use /api/auth/refresh to renew it." }) },
+    "/api/auth/refresh": { post: write("refresh", "Exchange a refresh token for a new token pair", ["Authentication"],
+      body({ refresh_token: refreshToken }), { refresh_token: refreshExample }, {
+        "200": success("New tokens issued; the old refresh token is now invalid", ref("AuthResponse"), { message: "Token refreshed", ...sessionExample, user: userExample }),
+        "401": error("Unknown, expired or already used refresh token", "Invalid or expired refresh token", "INVALID_REFRESH_TOKEN"),
+      }, { description: "Refresh tokens are single use and last 30 days. Always store the newest one." }) },
+    "/api/auth/logout": { post: write("logout", "Sign out this device", ["Authentication"],
+      body({ refresh_token: refreshToken }), { refresh_token: refreshExample }, { "200": message("Logged out") },
+      { description: "Revokes the refresh token. The access token expires on its own within an hour." }) },
+    "/api/auth/logout-all": { post: operation("logoutAll", "Sign out from all devices", ["Authentication"], {
+      "200": message("Logged out from all devices"), "401": authRequired,
+    }, { security: bearer, description: "Immediately invalidates every access and refresh token of this account." }) },
+    "/api/auth/forgot-password": { post: write("forgotPassword", "Send a password reset code", ["Authentication"],
+      body({ email }), { email: "mostafa@example.com" }, {
+        "200": message("If the account exists, a 6-digit reset code has been sent."), "503": emailFailed,
+      }, { description: "Known and unknown emails share the same response. Next step: POST /api/auth/reset-password." }) },
+    "/api/auth/reset-password": { post: write("resetPassword", "Reset the password with the emailed code", ["Authentication"],
+      body({ email, otp, newPassword }), { email: "mostafa@example.com", otp: "483920", newPassword: "NewExamplePass123" }, {
+        "200": message("Password reset successfully. Please log in again."), "400": invalidOtp,
+      }, { description: "Signs the account out everywhere; log in again with the new password." }) },
+    "/api/auth/profile": { get: operation("getTokenProfile", "Inspect authenticated token claims", ["Users"], {
+      "200": success("Access granted", body({ message: { type: "string" }, user: ref("TokenClaims") }),
+        { message: "Access granted", user: { user_id: "507f1f77bcf86cd799439011", email: "mostafa@example.com", tv: 0, iat: 1795435200, exp: 1795438800 } }),
       "401": authRequired,
-    }, { security: bearer, description: "Returns JWT claims. Use GET /api/users/profile for the current database profile." }) },
+    }, { security: bearer, description: "Returns the JWT claims. Use GET /api/users/profile for the stored profile." }) },
+
     "/api/users/profile": {
-      get: operation("getUserProfile", "Get the current user's database profile", ["Users"], {
-        "200": userResponse("Profile retrieved successfully"), "401": authRequired,
-        "404": error("The authenticated user no longer exists", "User not found"),
+      get: operation("getUserProfile", "Get your profile", ["Users"], {
+        "200": success("Profile retrieved successfully", ref("UserResponse"), { message: "Profile retrieved successfully", user: userExample }),
+        "401": authRequired, "404": error("The authenticated user no longer exists", "User not found", "USER_NOT_FOUND"),
       }, { security: bearer }),
-      put: writeOperation("updateUserProfile", "Update your name or phone number", ["Users"],
-        { ...bodySchema({ full_name: fullName, phone_number: phone }, []), minProperties: 1,
-          anyOf: [{ required: ["full_name"] }, { required: ["phone_number"] }] },
+      put: write("updateUserProfile", "Update your name or phone number", ["Users"],
+        { ...body({ full_name: fullName, phone_number: phone }, []), minProperties: 1 },
         { full_name: "Mostafa Sayed", phone_number: "01012345678" }, {
-          "200": userResponse("Profile updated successfully"), "401": authRequired,
-          "404": error("The authenticated user no longer exists", "User not found"),
-          "409": error("Another account already uses a unique profile value", "Email or another unique value is already registered", "DUPLICATE_RESOURCE"),
-        }, { security: bearer, description: "Send at least one of full_name or phone_number. Neither field accepts null or whitespace-only strings." }),
+          "200": success("Profile updated successfully", ref("UserResponse"), { message: "Profile updated successfully", user: userExample }),
+          "401": authRequired, "404": error("The authenticated user no longer exists", "User not found", "USER_NOT_FOUND"),
+        }, { security: bearer, description: "Send at least one of full_name or phone_number. Use `\"phone_number\": null` to remove the number." }),
     },
-    "/api/users/change-password": { put: writeOperation("changePassword", "Change your password while logged in", ["Users"],
-      bodySchema({ currentPassword: existingPassword, newPassword: password }),
-      { currentPassword: "ExamplePass123!", newPassword: "NewExamplePass123!" }, {
-        "200": message("Password changed successfully"), "401": authRequired,
-        "409": error("Password was changed by another request; retry with the current password", "Password changed during this request. Please try again.", "PASSWORD_CHANGED"),
-        "400": error("Invalid body or incorrect current password", "Current password is incorrect"),
-        "404": error("The authenticated user no longer exists", "User not found"),
-      }, { security: bearer, description: "Clears any pending password-reset token. Existing JWTs expire normally after one hour." }) },
+    "/api/users/change-password": { put: write("changePassword", "Change your password", ["Users"],
+      body({ currentPassword, newPassword }), { currentPassword: "ExamplePass123", newPassword: "NewExamplePass123" }, {
+        "200": success("Password changed; all other devices are signed out", ref("SessionResponse"), { message: "Password changed successfully", ...sessionExample }),
+        "400": error("Incorrect current password, or the new password equals the old one", "Current password is incorrect", "INCORRECT_PASSWORD"),
+        "401": authRequired,
+        "404": error("The authenticated user no longer exists", "User not found", "USER_NOT_FOUND"),
+        "409": error("Password was changed by another request; retry", "Password changed during this request. Please try again.", "PASSWORD_CHANGED"),
+      }, { security: bearer, description: "Every other session is revoked. The response contains a fresh token pair for this device, so store it." }) },
     "/openapi.json": { get: { operationId: "getOpenApi", summary: "Download this OpenAPI document", tags: ["Documentation"],
       responses: { "200": success("OpenAPI 3 document", { type: "object", additionalProperties: true }, { openapi: "3.0.3", info: { title: "Vehicle Finder API", version }, paths: {} }) } } },
-    "/api-docs/": { get: { operationId: "getSwaggerUi", summary: "Open the interactive Swagger UI", tags: ["Documentation"],
-      responses: { "200": { description: "Interactive API documentation", headers, content: { "text/html": { schema: { type: "string" }, example: "<!DOCTYPE html><html>...Swagger UI...</html>" } } } } } },
   };
   return {
     openapi: "3.0.3",
     info: { title: "Vehicle Finder API", version, description: [
-      "Interactive documentation for every API endpoint. Expand a route to see request fields, examples and success/error responses.",
-      "Start by registering, open the verification link from your email, then log in. Paste the returned JWT into **Authorize** to call protected routes.",
-      "Examples use fictitious data. Replace email tokens and JWT placeholders with real values from your own test account.",
-      "Requests with a body use application/json (32KB maximum). Errors include message, code and requestId; use the ID to locate the server log. Invalid JSON returns 400 INVALID_JSON. Unknown routes return 404 NOT_FOUND.",
-      "CORS preflight OPTIONS requests return 204 for configured origins; disallowed origins receive 403 CORS_ORIGIN_DENIED.",
+      "Interactive documentation. Expand a route, press **Try it out**, edit the example and **Execute**. Use the 🌙/☀️ button (top right) to switch dark and light mode.",
+      "**Quick start:** `POST /api/auth/register` → read the 6-digit code from your email → `POST /api/auth/verify-otp` (returns tokens) → paste `token` into **Authorize** → call protected routes.",
+      "**Tokens:** the access token lasts 1 hour. Renew it with `POST /api/auth/refresh`; refresh tokens are single use and last 30 days. Changing or resetting the password signs out every device.",
+      "**Errors** always look like `{ \"message\", \"code\", \"requestId\" }`. Validation errors also include `errors: [{ field, message }]`. Quote the `requestId` when reporting a problem. Rate limited requests return 429.",
+      "Examples use fictitious data. Requests with a body use `application/json` (32KB maximum).",
     ].join("\n\n") },
-    servers: [{ url: "/", description: "Current server (local, Railway or Render)" },
+    servers: [{ url: "/", description: "Current server" },
       ...(config.baseUrl ? [{ url: config.baseUrl, description: "Configured public backend URL" }] : [])],
     tags: [
       { name: "Status", description: "HTTP process status and database readiness" },
-      { name: "Authentication", description: "Registration, login, email verification and password recovery" },
+      { name: "Authentication", description: "Registration, email verification (OTP), login, tokens and password recovery" },
       { name: "Users", description: "Authenticated profile and password management" },
-      { name: "Documentation", description: "Interactive documentation and its OpenAPI source" },
+      { name: "Documentation", description: "OpenAPI source" },
     ],
     paths,
     components: {
-      securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "Paste the JWT returned by POST /api/auth/login, without the Bearer prefix." } },
+      securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "Paste the `token` returned by login or verify-otp, without the Bearer prefix." } },
       schemas: {
-        Error: bodySchema({ message: { type: "string" }, code: { type: "string" }, requestId: { type: "string", format: "uuid" } }),
-        User: bodySchema({
-          user_id: { oneOf: [{ type: "string" }, { type: "integer" }], description: "BIGSERIAL IDs are returned as strings; legacy schemas may use another ID type.", example: "1" },
-          full_name: fullName, email, phone_number: { ...phone, nullable: true }, is_email_verified: { type: "boolean" },
-          created_at: { type: "string", format: "date-time" },
+        Error: body({ message: { type: "string" }, code: { type: "string" },
+          errors: { type: "array", description: "Only for VALIDATION_ERROR.", items: body({ field: { type: "string" }, message: { type: "string" } }) },
+          requestId: { type: "string", format: "uuid" } }, ["message", "code", "requestId"]),
+        User: body({
+          user_id: { type: "string", pattern: "^[a-fA-F0-9]{24}$", example: "507f1f77bcf86cd799439011" },
+          full_name: fullName, email, phone_number: phone, is_email_verified: { type: "boolean" }, created_at: { type: "string", format: "date-time" },
         }, ["user_id", "full_name", "email", "is_email_verified"]),
-        TokenClaims: bodySchema({ user_id: { oneOf: [{ type: "string" }, { type: "integer" }] }, email,
-          iat: { type: "integer", description: "Issued at (Unix seconds)" }, exp: { type: "integer", description: "Expires at (Unix seconds)" } }),
-        Readiness: bodySchema({ status: { type: "string", enum: ["ok"] }, database: { type: "string", enum: ["connected"] } }),
-        ServerStatus: bodySchema({
-          status: { type: "string", enum: ["running"] }, message: { type: "string" }, service: { type: "string" }, version: { type: "string" },
-          environment: { type: "string" }, platform: { type: "string", enum: ["standalone", "railway", "render"] },
-          baseUrl: { type: "string", format: "uri" }, host: { type: "string" }, port: { type: "integer", minimum: 1, maximum: 65535 },
-          runtime: { type: "string" }, framework: { type: "string" }, uptimeSeconds: { type: "integer", minimum: 0 }, timestamp: { type: "string", format: "date-time" },
-          health: { type: "string" }, docs: { type: "string" }, openapi: { type: "string" },
+        Session: body({
+          token: { type: "string", description: "Access JWT (send as Authorization: Bearer <token>)." },
+          token_type: { type: "string", enum: ["Bearer"] }, expires_in: { type: "integer", description: "Access token lifetime in seconds." },
+          refresh_token: { type: "string" }, refresh_expires_in: { type: "integer", description: "Refresh token lifetime in seconds." },
         }),
+        SessionResponse: { allOf: [body({ message: { type: "string" } }), ref("Session")] },
+        AuthResponse: { allOf: [body({ message: { type: "string" } }), ref("Session"), body({ user: ref("User") })] },
+        UserResponse: body({ message: { type: "string" }, user: ref("User") }),
+        TokenClaims: body({ user_id: { type: "string" }, email, tv: { type: "integer", description: "Session version; changes when all sessions are revoked." },
+          iat: { type: "integer" }, exp: { type: "integer" } }, ["user_id"]),
+        Readiness: body({ status: { type: "string", enum: ["ok"] }, database: { type: "string", enum: ["connected"] } }),
+        ServerStatus: body({ status: { type: "string", enum: ["running"] }, service: { type: "string" }, version: { type: "string" },
+          health: { type: "string" }, docs: { type: "string" }, openapi: { type: "string" } }, ["status", "service", "version", "health"]),
       },
     },
   };

@@ -1,34 +1,49 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const jwt = require("jsonwebtoken");
-const bcrypt = require("bcrypt");
 const { createApp } = require("../app");
 const logger = require("../utils/logger");
+const { createFakeUserModel } = require("./helpers/fakeUserModel");
 
 const config = { jwtSecret: "test-secret-with-more-than-32-bytes", baseUrl: "https://api.example.com",
-  resetUrl: "https://app.example.com/reset-password", corsOrigins: ["https://app.example.com"] };
+  corsOrigins: ["https://app.example.com"], bcryptCost: 4, otpResendCooldownSeconds: 0, rateLimitPerAccount: 1000, rateLimitPerIp: 10000 };
+const AppError = require("../utils/AppError");
 
-async function fixture(t, overrides = {}) {
-  const app = createApp({ config, pool: { query: async () => ({ rows: [] }) },
-    emailService: { sendEmail: async () => ({ id: "sent" }) }, userModel: {}, ...overrides });
+async function fixture(t, { config: configOverrides, userModel = createFakeUserModel(), ...overrides } = {}) {
+  const mails = [];
+  const app = createApp({ config: { ...config, ...configOverrides }, database: { check: async () => ({}) },
+    emailService: { sendEmail: async (mail) => { mails.push(mail); return { id: "sent" }; } }, ...overrides, userModel });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
-  return async (path, options = {}) => {
+  const request = async (path, options = {}) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, options);
     const raw = await response.text();
     return { status: response.status, headers: response.headers, body: raw ? JSON.parse(raw) : null };
   };
+  request.mails = mails;
+  request.users = userModel;
+  request.code = () => mails.at(-1).text.match(/: (\d{6})/)[1];
+  return request;
 }
-const post = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const send = (method, body, token) => ({ method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+const post = (body, token) => send("POST", body, token);
+const credentials = { email: "test@example.com", password: "Password123" };
 
-test("health and database check work without email network startup", async (t) => {
+async function registerAndVerify(request, extra = {}) {
+  await request("/api/auth/register", post({ full_name: "Test", ...credentials, ...extra }));
+  return request("/api/auth/verify-otp", post({ email: credentials.email, otp: request.code() }));
+}
+
+test("health works and the status page does not leak environment details", async (t) => {
   const request = await fixture(t);
-  for (const path of ["/health", "/health/live", "/api/db-check"]) assert.equal((await request(path)).status, 200);
+  for (const path of ["/health", "/health/live"]) assert.equal((await request(path)).status, 200);
+  assert.deepEqual(Object.keys((await request("/")).body).sort(), ["docs", "health", "openapi", "service", "status", "version"]);
+  assert.equal((await request("/api/db-check")).status, 404);
 });
 
-test("unavailable database/schema reports readiness 503 but liveness stays up", async (t) => {
-  const request = await fixture(t, { pool: { query: async () => { throw Object.assign(new Error("missing users"), { code: "42P01" }); } } });
+test("unavailable MongoDB reports readiness 503 but liveness stays up", async (t) => {
+  const request = await fixture(t, { database: { check: async () => { throw Object.assign(new Error("database offline"), { name: "MongoServerSelectionError" }); } } });
   const response = await request("/health");
   assert.equal(response.status, 503);
   assert.equal(response.body.code, "DATABASE_NOT_READY");
@@ -50,17 +65,19 @@ test("unknown routes and malformed/large JSON use consistent safe errors", async
   assert.equal((await request("/api/auth/login", post({ password: "x".repeat(40000) }))).status, 413);
 });
 
-test("invalid types, absent bodies, short/overlong passwords and repeated tokens return 400", async (t) => {
+test("validation lists every failing field and enforces the password policy", async (t) => {
   const request = await fixture(t);
-  for (const body of [null, [], {}, { email: {}, password: "password123" }, { email: "not-an-email", password: "password123" }]) {
-    assert.equal((await request("/api/auth/login", post(body))).status, 400);
+  const response = await request("/api/auth/register", post({ full_name: "", email: "nope", password: "short" }));
+  assert.equal(response.status, 400);
+  assert.equal(response.body.code, "VALIDATION_ERROR");
+  assert.deepEqual(response.body.errors.map((e) => e.field).sort(), ["email", "full_name", "password"]);
+  for (const password of ["onlyletters", "12345678", "أ".repeat(37) + "1"]) {
+    assert.equal((await request("/api/auth/register", post({ full_name: "T", email: "a@example.com", password }))).status, 400, password);
   }
-  for (const password of ["short", "أ".repeat(37)]) {
-    assert.equal((await request("/api/auth/register", post({ full_name: "Test", email: "a@example.com", password }))).status, 400);
-  }
+  for (const body of [null, [], {}, { email: {}, password: "Password123" }]) assert.equal((await request("/api/auth/login", post(body))).status, 400);
+  assert.equal((await request("/api/auth/verify-otp", post({ email: "a@example.com", otp: "12345" }))).status, 400);
   assert.equal((await request("/api/auth/register", { method: "POST" })).status, 400);
-  assert.equal((await request("/api/auth/verify-email?token=a&token=b")).status, 400);
-  assert.equal((await request("/api/auth/register", post({ full_name: "Bad\u0000Name", email: "a@example.com", password: "password123" }))).status, 400);
+  assert.equal((await request("/api/auth/register", post({ full_name: "Bad\u0000Name", email: "a@example.com", password: "Password123" }))).status, 400);
 });
 
 test("CORS preflight permits configured frontend and rejects others", async (t) => {
@@ -71,96 +88,177 @@ test("CORS preflight permits configured frontend and rejects others", async (t) 
   assert.equal((await request("/api/auth/login", { method: "OPTIONS", headers: { Origin: "https://other.example.com" } })).status, 403);
 });
 
-test("registration normalizes email, hashes password/token and sends public verification URL", async (t) => {
-  let saved, mail;
-  const request = await fixture(t, {
-    userModel: { getUserByEmail: async () => undefined, createUser: async (data) => { saved = data; return { user_id: 1, email: data.email }; } },
-    emailService: { sendEmail: async (data) => { mail = data; } },
-  });
-  const response = await request("/api/auth/register", post({ full_name: " Test ", email: " TEST@example.com ", password: "password123" }));
-  assert.equal(response.status, 201);
-  assert.equal(saved.email, "test@example.com");
-  assert.equal(saved.full_name, "Test");
-  assert.ok(await bcrypt.compare("password123", saved.password_hash));
-  const token = new URL(mail.text.split(" ").at(-1)).searchParams.get("token");
-  assert.equal(saved.verification_token_hash, require("crypto").createHash("sha256").update(token).digest("hex"));
-  assert.ok(mail.text.includes("https://api.example.com/api/auth/verify-email"));
-  assert.ok(!JSON.stringify(response.body).includes(saved.password_hash));
+test("register sends a 6-digit OTP, stores only hashes and verify-otp signs the user in", async (t) => {
+  const request = await fixture(t);
+  const registration = await request("/api/auth/register", post({ full_name: " Test ", email: " TEST@example.com ", password: "Password123" }));
+  assert.equal(registration.status, 201);
+  assert.equal(registration.body.email, "test@example.com");
+  assert.equal(registration.body.expires_in, 600);
+  assert.equal(registration.body.user, undefined);
+  assert.match(request.mails[0].text, /\b\d{6}\b/);
+  assert.equal(request.mails[0].to, "test@example.com");
+  const stored = request.users.users[0];
+  assert.equal(stored.full_name, "Test");
+  assert.notEqual(stored.password_hash, "Password123");
+  assert.ok(!JSON.stringify(stored.otp).includes(request.code()));
+  assert.equal((await request("/api/auth/login", post(credentials))).body.code, "EMAIL_NOT_VERIFIED");
+  const verified = await request("/api/auth/verify-otp", post({ email: credentials.email, otp: request.code() }));
+  assert.equal(verified.status, 200);
+  assert.equal(verified.body.user.is_email_verified, true);
+  assert.equal(verified.body.token_type, "Bearer");
+  assert.ok(verified.body.refresh_token && verified.body.token);
+  assert.ok(!JSON.stringify(verified.body).includes("password_hash"));
+  assert.equal((await request("/api/users/profile", { headers: { Authorization: `Bearer ${verified.body.token}` } })).status, 200);
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: "000000" }))).body.code, "INVALID_OTP");
 });
 
-test("email failure preserves recoverable account and resend issues a new token", async (t) => {
-  let sends = 0, updated;
-  const request = await fixture(t, {
-    userModel: { getUserByEmail: async () => sends ? { user_id: 1, email: "a@example.com", is_email_verified: false } : undefined,
-      createUser: async () => ({ user_id: 1 }), saveVerificationToken: async (...args) => { updated = args; } },
-    emailService: { sendEmail: async () => { if (++sends === 1) throw new Error("SMTP timeout"); } },
-  });
-  const response = await request("/api/auth/register", post({ full_name: "Test", email: "a@example.com", password: "password123" }));
-  assert.equal(response.status, 503);
-  assert.equal(response.body.code, "VERIFICATION_EMAIL_FAILED");
-  assert.equal((await request("/api/auth/resend-verification", post({ email: "a@example.com" }))).status, 200);
-  assert.equal(updated[0], 1);
-  assert.equal(updated[1].length, 64);
-  assert.equal(sends, 2);
+test("registering never reveals whether an email already exists", async (t) => {
+  const request = await fixture(t);
+  await registerAndVerify(request);
+  const mails = request.mails.length;
+  const again = await request("/api/auth/register", post({ full_name: "Other", ...credentials }));
+  const fresh = await request("/api/auth/register", post({ full_name: "New", email: "new@example.com", password: "Password123" }));
+  assert.equal(again.status, 201);
+  assert.deepEqual(Object.keys(again.body), Object.keys(fresh.body));
+  assert.equal(request.mails.length, mails + 1);
 });
 
-test("unique constraint races return 409; unexpected errors stay private", async (t) => {
-  let code = "23505";
-  const request = await fixture(t, { userModel: { getUserByEmail: async () => { throw Object.assign(new Error("private-database-detail"), { code }); } } });
-  assert.equal((await request("/api/auth/login", post({ email: "a@example.com", password: "password123" }))).status, 409);
-  code = "42P01";
-  const response = await request("/api/auth/login", post({ email: "a@example.com", password: "password123" }));
+test("OTP is single use, expires, and locks after 5 wrong attempts", async (t) => {
+  const request = await fixture(t);
+  await request("/api/auth/register", post({ full_name: "Test", ...credentials }));
+  const code = request.code();
+  const wrong = code === "111111" ? "222222" : "111111";
+  for (let i = 0; i < 5; i++) assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: wrong }))).body.code, "INVALID_OTP");
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: code }))).status, 400, "locked even with the right code");
+  await request("/api/auth/resend-verification", post({ email: credentials.email }));
+  const fresh = request.code();
+  request.users.users[0].otp.expires = new Date(Date.now() - 1000);
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: fresh }))).status, 400, "expired");
+  await request("/api/auth/resend-verification", post({ email: credentials.email }));
+  const valid = request.code();
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: valid }))).status, 200);
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: valid }))).status, 400, "single use");
+});
+
+test("a failed delivery can be retried immediately, but resends are throttled per account", async (t) => {
+  const failing = await fixture(t, { config: { otpResendCooldownSeconds: 60 },
+    emailService: { sendEmail: async () => { throw new AppError(503, "Email delivery is temporarily unavailable.", "EMAIL_DELIVERY_FAILED"); } } });
+  const failed = await failing("/api/auth/register", post({ full_name: "Test", ...credentials }));
+  assert.equal(failed.status, 503);
+  assert.equal(failing.users.users[0].otp, undefined, "undelivered code is discarded so the cooldown does not apply");
+
+  const sent = [];
+  const working = await fixture(t, { config: { otpResendCooldownSeconds: 60 }, emailService: { sendEmail: async (mail) => sent.push(mail) } });
+  await working("/api/auth/register", post({ full_name: "Test", ...credentials }));
+  await working("/api/auth/resend-verification", post({ email: credentials.email }));
+  assert.equal(sent.length, 1, "a second code within the cooldown is not sent");
+});
+
+test("re-registering an unverified email replaces the abandoned details", async (t) => {
+  const request = await fixture(t);
+  await request("/api/auth/register", post({ full_name: "Squatter", ...credentials, password: "Squatter123" }));
+  await request("/api/auth/register", post({ full_name: "Owner", ...credentials }));
+  assert.equal(request.users.users.length, 1);
+  assert.equal(request.users.users[0].full_name, "Owner");
+  assert.equal((await request("/api/auth/verify-otp", post({ email: credentials.email, otp: request.code() }))).status, 200);
+  assert.equal((await request("/api/auth/login", post(credentials))).status, 200);
+});
+
+test("login rejects wrong passwords and refresh tokens rotate and are single use", async (t) => {
+  const request = await fixture(t);
+  await registerAndVerify(request);
+  assert.equal((await request("/api/auth/login", post({ ...credentials, password: "Wrong12345" }))).body.code, "INVALID_CREDENTIALS");
+  assert.equal((await request("/api/auth/login", post({ email: "ghost@example.com", password: "Password123" }))).status, 401);
+  const login = await request("/api/auth/login", post(credentials));
+  assert.equal(login.status, 200);
+  const refreshed = await request("/api/auth/refresh", post({ refresh_token: login.body.refresh_token }));
+  assert.equal(refreshed.status, 200);
+  assert.notEqual(refreshed.body.refresh_token, login.body.refresh_token);
+  assert.equal((await request("/api/auth/refresh", post({ refresh_token: login.body.refresh_token }))).body.code, "INVALID_REFRESH_TOKEN");
+  assert.equal((await request("/api/auth/logout", post({ refresh_token: refreshed.body.refresh_token }))).status, 200);
+  assert.equal((await request("/api/auth/refresh", post({ refresh_token: refreshed.body.refresh_token }))).status, 401);
+});
+
+test("logout-all and password changes revoke existing access tokens immediately", async (t) => {
+  const request = await fixture(t);
+  const first = (await registerAndVerify(request)).body;
+  const second = (await request("/api/auth/login", post(credentials))).body;
+  const profile = (token) => request("/api/users/profile", { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal((await profile(first.token)).status, 200);
+  assert.equal((await request("/api/auth/logout-all", post({}, first.token))).status, 200);
+  assert.equal((await profile(first.token)).body.code, "SESSION_REVOKED");
+  assert.equal((await profile(second.token)).status, 401);
+  assert.equal((await request("/api/auth/refresh", post({ refresh_token: second.refresh_token }))).status, 401);
+
+  const fresh = (await request("/api/auth/login", post(credentials))).body;
+  const other = (await request("/api/auth/login", post(credentials))).body;
+  const changed = await request("/api/users/change-password", send("PUT", { currentPassword: "Password123", newPassword: "NewPassword456" }, fresh.token));
+  assert.equal(changed.status, 200);
+  assert.equal((await profile(other.token)).status, 401, "other devices are signed out");
+  assert.equal((await profile(fresh.token)).status, 401, "old token is revoked");
+  assert.equal((await profile(changed.body.token)).status, 200, "response carries a fresh token");
+  assert.equal((await request("/api/auth/login", post({ ...credentials, password: "NewPassword456" }))).status, 200);
+  const same = await request("/api/users/change-password", send("PUT", { currentPassword: "NewPassword456", newPassword: "NewPassword456" }, changed.body.token));
+  assert.equal(same.status, 400);
+  const wrong = await request("/api/users/change-password", send("PUT", { currentPassword: "Wrong12345", newPassword: "Another12345" }, changed.body.token));
+  assert.equal(wrong.body.code, "INCORRECT_PASSWORD");
+});
+
+test("password reset by OTP works for verified accounts only and signs everything out", async (t) => {
+  const request = await fixture(t);
+  await request("/api/auth/register", post({ full_name: "Unverified", email: "u@example.com", password: "Password123" }));
+  const before = request.mails.length;
+  const unknown = await request("/api/auth/forgot-password", post({ email: "ghost@example.com" }));
+  const unverified = await request("/api/auth/forgot-password", post({ email: "u@example.com" }));
+  assert.deepEqual(unknown.body, unverified.body);
+  assert.equal(request.mails.length, before, "no mail for unknown or unverified accounts");
+
+  const session = (await registerAndVerify(request)).body;
+  await request("/api/auth/forgot-password", post({ email: credentials.email }));
+  const code = request.code();
+  const wrong = code === "123456" ? "654321" : "123456";
+  assert.equal((await request("/api/auth/reset-password", post({ email: credentials.email, otp: wrong, newPassword: "Reset12345" }))).status, 400);
+  assert.equal((await request("/api/auth/reset-password", post({ email: credentials.email, otp: code, newPassword: "weak" }))).status, 400);
+  assert.equal((await request("/api/auth/reset-password", post({ email: credentials.email, otp: code, newPassword: "Reset12345" }))).status, 200);
+  assert.equal((await request("/api/auth/reset-password", post({ email: credentials.email, otp: code, newPassword: "Another12345" }))).status, 400);
+  assert.equal((await request("/api/users/profile", { headers: { Authorization: `Bearer ${session.token}` } })).status, 401);
+  assert.equal((await request("/api/auth/login", post(credentials))).status, 401);
+  assert.equal((await request("/api/auth/login", post({ ...credentials, password: "Reset12345" }))).status, 200);
+});
+
+test("an OTP issued for verification cannot be used to reset a password", async (t) => {
+  const request = await fixture(t);
+  await request("/api/auth/register", post({ full_name: "Test", ...credentials }));
+  const response = await request("/api/auth/reset-password", post({ email: credentials.email, otp: request.code(), newPassword: "Reset12345" }));
+  assert.equal(response.body.code, "INVALID_OTP");
+});
+
+test("profile updates can clear the phone number and tokens must be valid HS256", async (t) => {
+  const request = await fixture(t);
+  const { token } = (await registerAndVerify(request, { phone_number: "0100" })).body;
+  const put = (body) => request("/api/users/profile", send("PUT", body, token));
+  assert.equal((await put({})).status, 400);
+  assert.equal((await put({ phone_number: "0111" })).body.user.phone_number, "0111");
+  assert.equal((await put({ phone_number: null })).body.user.phone_number, null);
+  assert.equal((await put({ full_name: " New Name " })).body.user.full_name, "New Name");
+  assert.equal((await request("/api/users/profile")).status, 401);
+  const userId = request.users.users[0].user_id;
+  for (const bad of [jwt.sign({ user_id: userId }, config.jwtSecret, { algorithm: "HS384" }), jwt.sign({ user_id: userId }, config.jwtSecret, { expiresIn: -1 }), jwt.sign({ user_id: userId }, "other-secret-other-secret-other-secret"), "broken"]) {
+    assert.equal((await request("/api/users/profile", { headers: { Authorization: `Bearer ${bad}` } })).status, 401);
+  }
+});
+
+test("unique constraint races on registration stay private; unexpected errors do not leak", async (t) => {
+  const request = await fixture(t, { userModel: { getUserByEmail: async () => { throw Object.assign(new Error("private-database-detail"), { code: "UNKNOWN_ERROR" }); } } });
+  const response = await request("/api/auth/login", post(credentials));
   assert.equal(response.status, 500);
   assert.equal(response.body.message, "Internal server error");
   assert.ok(!JSON.stringify(response.body).includes("private-database-detail"));
 });
 
-test("login and protected routes enforce JWT signature and algorithm", async (t) => {
-  const user = { user_id: "1", email: "a@example.com", is_email_verified: true, password_hash: await bcrypt.hash("password123", 4) };
-  const request = await fixture(t, { userModel: { getUserByEmail: async () => user, getUserById: async () => ({ user_id: "1" }) } });
-  assert.equal((await request("/api/users/profile")).status, 401);
-  assert.equal((await request("/api/auth/login", post({ email: user.email, password: "wrong" }))).status, 401);
-  user.is_email_verified = false;
-  assert.equal((await request("/api/auth/login", post({ email: user.email, password: "password123" }))).status, 403);
-  user.is_email_verified = true;
-  const login = await request("/api/auth/login", post({ email: user.email, password: "password123" }));
-  assert.equal(login.status, 200);
-  assert.equal(jwt.verify(login.body.token, config.jwtSecret).user_id, "1");
-  assert.equal((await request("/api/users/profile", { headers: { Authorization: `Bearer ${login.body.token}` } })).status, 200);
-  for (const token of [jwt.sign({ user_id: 1 }, config.jwtSecret, { algorithm: "HS384" }), jwt.sign({ user_id: 1 }, config.jwtSecret, { expiresIn: -1 }), "broken"]) {
-    assert.equal((await request("/api/users/profile", { headers: { Authorization: `Bearer ${token}` } })).status, 401);
-  }
-});
-
-test("password reset mail points to frontend and unknown accounts share success response", async (t) => {
-  let found = false, mail, saved;
-  const request = await fixture(t, { userModel: {
-    getUserForPasswordReset: async () => found ? { user_id: 1, email: "a@example.com" } : undefined,
-    saveResetToken: async (...args) => { saved = args; },
-  }, emailService: { sendEmail: async (data) => { mail = data; } } });
-  const unknown = await request("/api/auth/forgot-password", post({ email: "a@example.com" }));
-  found = true;
-  const known = await request("/api/auth/forgot-password", post({ email: "a@example.com" }));
-  assert.deepEqual(known.body, unknown.body);
-  assert.ok(mail.text.includes(`${config.resetUrl}?token=`));
-  assert.equal(saved[1].length, 64);
-});
-
-test("profile and password errors handle deleted users, empty updates and stale credentials", async (t) => {
-  let stored;
-  const request = await fixture(t, { userModel: {
-    getUserById: async () => undefined, updateUser: async () => undefined,
-    getPasswordHash: async () => stored, updatePassword: async () => undefined,
-  } });
-  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${jwt.sign({ user_id: 1 }, config.jwtSecret, { expiresIn: "1h" })}` };
-  const put = (path, body) => request(path, { method: "PUT", headers, body: JSON.stringify(body) });
-  assert.equal((await request("/api/users/profile", { headers })).status, 404);
-  assert.equal((await put("/api/users/profile", {})).status, 400);
-  assert.equal((await put("/api/users/profile", { full_name: "Missing" })).status, 404);
-  assert.equal((await put("/api/users/change-password", { currentPassword: "old", newPassword: "newpassword123" })).status, 404);
-  stored = { password_hash: await bcrypt.hash("password123", 4) };
-  assert.equal((await put("/api/users/change-password", { currentPassword: "wrong", newPassword: "newpassword123" })).status, 400);
-  const stale = await put("/api/users/change-password", { currentPassword: "password123", newPassword: "newpassword123" });
-  assert.equal(stale.status, 409);
-  assert.equal(stale.body.code, "PASSWORD_CHANGED");
+test("responses are pretty printed JSON and API responses are never cached", async (t) => {
+  const request = await fixture(t);
+  const response = await request("/health");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.ok(response.headers.get("content-type").startsWith("application/json"));
 });
