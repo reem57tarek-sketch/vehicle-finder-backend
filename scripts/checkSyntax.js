@@ -10,7 +10,7 @@ function check(directory) {
     if (excluded.has(entry.name) || entry.isSymbolicLink()) continue;
     const file = path.join(directory, entry.name);
     if (entry.isDirectory()) check(file);
-    else if (entry.isFile() && file.endsWith(".js")) {
+    else if (entry.isFile() && /\.(?:c?js|mjs)$/.test(file)) {
       const result = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", windowsHide: true });
       checked++;
       if (result.error || result.status !== 0) {

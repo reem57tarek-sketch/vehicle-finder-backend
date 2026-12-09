@@ -1,28 +1,21 @@
-function integer(env, key, fallback, max = 2147483647) {
+function integer(env, key, fallback, max = 2147483647, min = 1) {
   const raw = env[key] ?? fallback;
-  if (!/^\d+$/.test(String(raw)) || Number(raw) < 1 || Number(raw) > max) throw new Error(`${key} must be an integer between 1 and ${max}`);
+  if (!/^\d+$/.test(String(raw)) || Number(raw) < min || Number(raw) > max) throw new Error(`${key} must be an integer between ${min} and ${max}`);
   return Number(raw);
 }
 function httpUrl(value, key, production) {
   let url;
   try { url = new URL(value); } catch { throw new Error(`${key} must be a valid absolute URL`); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-      (production && url.protocol !== 'https:')) throw new Error(`${key} must be an HTTP URL (HTTPS in production), without credentials, query or fragment`);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      (production && url.protocol !== "https:")) throw new Error(`${key} must be an HTTP URL (HTTPS in production), without credentials, query or fragment`);
   return url.toString().replace(/\/$/, "");
 }
 function loadDatabaseConfig(env = process.env) {
-  if (!env.DATABASE_URL && !(env.DB_HOST && env.DB_NAME && env.DB_USER && env.DB_PASSWORD) &&
-      !(env.PGHOST && env.PGDATABASE && env.PGUSER && env.PGPASSWORD)) throw new Error("Configure DATABASE_URL or DB_HOST, DB_NAME, DB_USER, DB_PASSWORD (PG* equivalents supported)");
-  if (env.DATABASE_URL) {
-    try { if (!["postgres:", "postgresql:"].includes(new URL(env.DATABASE_URL).protocol)) throw new Error(); }
-    catch { throw new Error("DATABASE_URL must be a valid PostgreSQL URL"); }
-  }
-  if (env.DB_SSL !== undefined && !["true", "false"].includes(env.DB_SSL)) throw new Error("DB_SSL must be true or false");
-  return {
-    dbPort: integer(env, "DB_PORT", env.PGPORT || 5432, 65535),
-    dbPoolMax: integer(env, "DB_POOL_MAX", 10, 100),
-    dbTimeout: integer(env, "DB_TIMEOUT_MS", 5000, 60000),
-  };
+  const mongoUri = env.MONGODB_URI;
+  if (!mongoUri || !/^mongodb(?:\+srv)?:\/\//.test(mongoUri)) throw new Error("MONGODB_URI must be a MongoDB connection string");
+  const mongoDbName = env.MONGODB_DB_NAME || "vehicle_finder";
+  if (!/^[a-zA-Z0-9_-]+$/.test(mongoDbName)) throw new Error("MONGODB_DB_NAME must contain letters, digits, underscores or hyphens");
+  return { mongoUri, mongoDbName, dbPoolMax: integer(env, "DB_POOL_MAX", 10, 100), dbTimeout: integer(env, "DB_TIMEOUT_MS", 5000, 60000) };
 }
 function loadConfig(env = process.env) {
   const production = env.NODE_ENV === "production";
@@ -32,12 +25,12 @@ function loadConfig(env = process.env) {
   const publicUrl = env.PUBLIC_BASE_URL || env.RENDER_EXTERNAL_URL || (env.RAILWAY_PUBLIC_DOMAIN ? `https://${env.RAILWAY_PUBLIC_DOMAIN}` : undefined);
   if (production && !publicUrl) throw new Error("PUBLIC_BASE_URL is required in production");
   const baseUrl = httpUrl(publicUrl || `http://localhost:${port}`, "PUBLIC_BASE_URL", production);
-  const resetUrl = env.PASSWORD_RESET_URL ? httpUrl(env.PASSWORD_RESET_URL, "PASSWORD_RESET_URL", production) : undefined;
-  if (production && !resetUrl) throw new Error("PASSWORD_RESET_URL must point to the frontend reset-password page");
-  const emailProvider = env.EMAIL_PROVIDER || (env.RESEND_API_KEY ? "resend" : env.SMTP_HOST ? "smtp" : "disabled");
-  if (!["resend", "smtp", "disabled"].includes(emailProvider)) throw new Error("EMAIL_PROVIDER must be resend, smtp or disabled");
-  if (production && emailProvider === "disabled") throw new Error("Configure a production email provider (resend or smtp)");
+  const emailProvider = env.EMAIL_PROVIDER ||
+    (env.BREVO_API_KEY ? "brevo" : env.RESEND_API_KEY ? "resend" : env.SMTP_HOST ? "smtp" : "disabled");
+  if (!["brevo", "resend", "smtp", "disabled"].includes(emailProvider)) throw new Error("EMAIL_PROVIDER must be brevo, resend, smtp or disabled");
+  if (production && emailProvider === "disabled") throw new Error("Configure a production email provider (brevo, resend or smtp)");
   if (emailProvider !== "disabled" && !env.EMAIL_FROM) throw new Error("EMAIL_FROM is required for email delivery");
+  if (emailProvider === "brevo" && !env.BREVO_API_KEY) throw new Error("BREVO_API_KEY is required");
   if (emailProvider === "resend" && !env.RESEND_API_KEY) throw new Error("RESEND_API_KEY is required");
   if (emailProvider === "smtp" && !(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD)) throw new Error("SMTP_HOST, SMTP_USER and SMTP_PASSWORD are required");
   if (env.SMTP_SECURE !== undefined && !["true", "false"].includes(env.SMTP_SECURE)) throw new Error("SMTP_SECURE must be true or false");
@@ -45,9 +38,18 @@ function loadConfig(env = process.env) {
     production, environment: env.NODE_ENV || "development",
     platform: env.RAILWAY_PROJECT_ID || env.RAILWAY_PUBLIC_DOMAIN ? "railway" :
       env.RENDER || env.RENDER_EXTERNAL_URL ? "render" : "standalone",
-    port, host: "0.0.0.0", baseUrl, resetUrl: resetUrl || `${baseUrl}/reset-password`,
+    port, host: "0.0.0.0", baseUrl,
     jwtSecret: env.JWT_SECRET, emailProvider,
     smtpPort: integer(env, "SMTP_PORT", 587, 65535),
+    accessTokenTtl: integer(env, "ACCESS_TOKEN_TTL_SECONDS", 3600, 86400, 60),
+    refreshTokenTtlDays: integer(env, "REFRESH_TOKEN_TTL_DAYS", 30, 365),
+    otpTtlMinutes: integer(env, "OTP_TTL_MINUTES", 10, 60),
+    otpResendCooldownSeconds: integer(env, "OTP_RESEND_COOLDOWN_SECONDS", 60, 3600, 0),
+    bcryptCost: integer(env, "BCRYPT_COST", 10, 15, 8),
+    rateLimitPerAccount: integer(env, "RATE_LIMIT_PER_ACCOUNT", 10, 10000),
+    rateLimitPerIp: integer(env, "RATE_LIMIT_PER_IP", 300, 100000),
+    docsEnabled: env.DOCS_ENABLED !== "false",
+    trustProxy: integer(env, "TRUST_PROXY", 1, 10, 0),
     ...database,
     corsOrigins: (env.CORS_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
       const url = httpUrl(s, "CORS_ORIGINS", production);
