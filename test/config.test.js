@@ -58,3 +58,47 @@ test("logger redacts credentials, URLs, tokens, and nested error causes", () => 
     else process.env.JWT_SECRET = original;
   }
 });
+
+test("email provider selection supports Brevo and refuses an undeliverable production setup", () => {
+  const production = { ...env, NODE_ENV: "production", PUBLIC_BASE_URL: "https://api.example.com" };
+  assert.throws(() => loadConfig(production), /email provider/);
+  assert.throws(() => loadConfig({ ...production, EMAIL_PROVIDER: "brevo", EMAIL_FROM: "a@example.com" }), /BREVO_API_KEY/);
+  assert.throws(() => loadConfig({ ...production, BREVO_API_KEY: "key" }), /EMAIL_FROM/);
+  const config = loadConfig({ ...production, BREVO_API_KEY: "key", EMAIL_FROM: "Vehicle Finder <a@example.com>" });
+  assert.equal(config.emailProvider, "brevo");
+  assert.equal(config.otpTtlMinutes, 10);
+  assert.equal(config.accessTokenTtl, 3600);
+  assert.equal(config.bcryptCost, 10);
+  assert.equal(config.docsEnabled, true);
+  assert.equal(loadConfig({ ...env, DOCS_ENABLED: "false" }).docsEnabled, false);
+  assert.throws(() => loadConfig({ ...env, BCRYPT_COST: "4" }));
+});
+
+test("Brevo delivery uses the HTTPS API with the parsed sender and the api-key header", async () => {
+  const service = createEmailService({ emailProvider: "brevo" }, { BREVO_API_KEY: "xkeysib-test", EMAIL_FROM: "Vehicle Finder <noreply@example.com>" }, async (url, options) => {
+    assert.equal(url, "https://api.brevo.com/v3/smtp/email");
+    assert.equal(options.headers["api-key"], "xkeysib-test");
+    const payload = JSON.parse(options.body);
+    assert.deepEqual(payload.sender, { name: "Vehicle Finder", email: "noreply@example.com" });
+    assert.deepEqual(payload.to, [{ email: "a@example.com" }]);
+    assert.equal(payload.textContent, "hello");
+    return { ok: true, json: async () => ({ messageId: "<brevo-1@smtp-relay>" }) };
+  });
+  assert.deepEqual(await service.sendEmail({ to: "a@example.com", subject: "test", text: "hello" }), { id: "<brevo-1@smtp-relay>" });
+  for (const impl of [async () => ({ ok: false, status: 401 }), async () => ({ ok: true, json: async () => ({}) })]) {
+    await assert.rejects(createEmailService({ emailProvider: "brevo" }, {}, impl).sendEmail({}), { status: 503, code: "EMAIL_DELIVERY_FAILED" });
+  }
+});
+
+test("OTP codes are 6 digits, keyed hashes, and compared safely", () => {
+  const { generateOtp, hashOtp, safeEqual } = require("../services/otpService");
+  const { otpEmail } = require("../services/emailTemplates");
+  for (let i = 0; i < 200; i++) assert.match(generateOtp(), /^\d{6}$/);
+  const hash = hashOtp("secret", "a@example.com", "verify", "123456");
+  assert.notEqual(hash, hashOtp("secret", "a@example.com", "reset", "123456"));
+  assert.notEqual(hash, hashOtp("other", "a@example.com", "verify", "123456"));
+  assert.ok(safeEqual(hash, hash) && !safeEqual(hash, "short"));
+  const mail = otpEmail({ name: "<script>alert(1)</script>", code: "123456", minutes: 10, purpose: "verify" });
+  assert.ok(!mail.html.includes("<script>"));
+  assert.ok(mail.text.includes("123456") && mail.html.includes("123456"));
+});

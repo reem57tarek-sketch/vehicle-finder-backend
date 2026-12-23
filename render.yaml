@@ -17,13 +17,11 @@ services:
         sync: false
       - key: PUBLIC_BASE_URL
         sync: false
-      - key: PASSWORD_RESET_URL
-        sync: false
       - key: CORS_ORIGINS
         sync: false
       - key: EMAIL_PROVIDER
-        value: resend
+        value: brevo
       - key: EMAIL_FROM
         sync: false
-      - key: RESEND_API_KEY
+      - key: BREVO_API_KEY
         sync: false

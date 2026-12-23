@@ -1,114 +1,57 @@
-
-const { MongoClient } = require("mongodb");
+// ================ الاتصال بقاعدة البيانات (MongoDB عن طريق Mongoose) ================
+// الملف ده بس بيدير الاتصال وتجهيز الـ Model. مفيهوش منطق أعمال، ده شغل models/User.js.
+const mongoose = require("mongoose");
 const logger = require("../utils/logger");
+const { modelNames } = require("../models");
+const { userSchema } = require("../models/user.model");
 
 function createDatabase(config) {
-  const client = new MongoClient(config.mongoUri, {
-    maxPoolSize: config.dbPoolMax,
-    serverSelectionTimeoutMS: config.dbTimeout,
-    connectTimeoutMS: config.dbTimeout,
-    socketTimeoutMS: config.dbTimeout,
-    waitQueueTimeoutMS: config.dbTimeout,
-    appName: "vehicle-finder-backend",
-  });
-
-  const db = client.db(config.mongoDbName);
+  let connection;
+  let UserModel;
+  // بنتصل مرة واحدة بس ونفضل نستخدم نفس الاتصال (حتى لو جه طلبات كتير في نفس الوقت).
   let initialization;
 
-  async function ready() {
-    if (!initialization) {
-      initialization = (async () => {
-        await client.connect();
-
-        await db.collection("users").createIndexes([
-          {
-            key: { email: 1 },
-            name: "users_email_unique",
-            unique: true,
-            collation: { locale: "en", strength: 2 },
-          },
-          {
-            key: { verification_token_hash: 1 },
-            name: "users_verification_token",
-          },
-          {
-            key: { reset_token_hash: 1 },
-            name: "users_reset_token",
-          },
-        ]);
-
-        await db.collection("admins").createIndexes([
-          {
-            key: { email: 1 },
-            name: "admins_email_unique",
-            unique: true,
-            collation: { locale: "en", strength: 2 },
-          },
-        ]);
-
-        await db.collection("vehicles").createIndexes([
-          {
-            key: { report_id: 1 },
-            name: "vehicles_report_id_unique",
-            unique: true,
-          },
-        ]);
-
-        logger.info("database.ready", {
-          engine: "mongodb",
-        });
-      })().catch((error) => {
-        initialization = undefined;
-        throw error;
+  async function open() {
+    // اتصال جديد في كل محاولة: لو المحاولة فشلت نقفلها وناخد محاولة نضيفة بعدين.
+    const attempt = mongoose.createConnection();
+    // بنحفظه من البداية عشان close() يقدر يقطع المحاولة لو السيرفر اتقفل وهي لسه شغالة.
+    connection = attempt;
+    try {
+      await attempt.openUri(config.mongoUri, {
+        dbName: config.mongoDbName, maxPoolSize: config.dbPoolMax, serverSelectionTimeoutMS: config.dbTimeout,
+        connectTimeoutMS: config.dbTimeout, socketTimeoutMS: config.dbTimeout,
+        waitQueueTimeoutMS: config.dbTimeout, appName: "vehicle-finder-backend",
+        bufferCommands: false, autoIndex: false,
       });
+      // ربط الـ Schema بالاتصال (بيطلع Model اسمه User على collection اسمه users).
+      const Model = attempt.model(modelNames.user, userSchema);
+      // إنشاء الـ Indexes (لو موجودة بنفس الإعدادات مبيحصلش حاجة).
+      await Model.createIndexes();
+      UserModel = Model;
+      logger.info("database.ready", { engine: "mongodb", orm: "mongoose" });
+    } catch (error) {
+      if (connection === attempt) connection = undefined;
+      await attempt.close().catch(() => {});
+      throw error;
     }
+  }
 
+  async function ready() {
+    if (!initialization) initialization = open().catch((error) => { initialization = undefined; throw error; });
     await initialization;
   }
 
-  async function collection(name) {
-    await ready();
-    return db.collection(name);
-  }
-
-  async function withTransaction(callback) {
-    await ready();
-
-    const session = client.startSession();
-
-    try {
-      return await session.withTransaction(
-        async () => callback(session),
-        {
-          readPreference: "primary",
-          readConcern: { level: "snapshot" },
-          writeConcern: { w: "majority" },
-        }
-      );
-    } finally {
-      await session.endSession();
-    }
-  }
-
   return {
-    users: () => collection("users"),
-    vehicles: () => collection("vehicles"),
-    reports: () => collection("reports"),
-    requests: () => collection("requests"),
-    admins: () => collection("admins"),
-
-    withTransaction,
-
-    async check() {
-      await ready();
-      await db.command({ ping: 1 });
-    },
-
+    // بترجّع Mongoose Model للمستخدمين (بيستخدمه models/User.js).
+    async users() { await ready(); return UserModel; },
+    // فحص الجاهزية لـ /health.
+    async check() { await ready(); await connection.db.command({ ping: 1 }); },
     async close() {
-      await initialization?.catch(() => {});
-      await client.close();
+      initialization?.catch(() => {});
+      // لو الاتصال لسه بيحاول (الداتابيز مش رادّة)، بنقطع المحاولة بالقوة بدل ما نستنى انتهاء المهلة.
+      await connection?.getClient?.()?.close(true).catch(() => {});
+      await connection?.close().catch(() => {});
     },
   };
 }
-
 module.exports = { createDatabase };
